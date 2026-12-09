@@ -11,7 +11,32 @@ import SwiftUI
 struct DrawTogetherApp: App {
     var body: some Scene {
         WindowGroup {
-            DrawingListView()
+            RootView()
+        }
+    }
+}
+
+private struct RootView: View {
+    @State private var isDittoInitialized = false
+
+    private var isRunningTests: Bool {
+        NSClassFromString("XCTestCase") != nil
+    }
+
+    var body: some View {
+        Group {
+            if isRunningTests {
+                EmptyView()
+            } else if isDittoInitialized {
+                DrawingListView()
+            } else {
+                ProgressView("Initializing...")
+            }
+        }
+        .task {
+            guard !isRunningTests else { return }
+            try? await DittoManager.initializeSharedInstance()
+            isDittoInitialized = true
         }
     }
 }
