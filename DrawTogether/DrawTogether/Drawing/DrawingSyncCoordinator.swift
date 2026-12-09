@@ -18,20 +18,20 @@ class DrawingSyncCoordinator: NSObject, PKCanvasViewDelegate {
     var toolPicker: PKToolPicker?
     private var observer: DittoStoreObserver?
     private(set) var model: DittoDrawingModel {
-        didSet { onModelUpdate?() }
+        didSet { onModelDidUpdate?() }
     }
     private var isUpdatingFromDitto = false
 
     /// Optional callback invoked after the model is updated (e.g., after inbound sync).
     /// Used by tests to fulfill expectations without timers or polling.
-    var onModelUpdate: (() -> Void)?
+    var onModelDidUpdate: (() -> Void)?
     weak var canvasView: PKCanvasView?
 
     /// The Ditto instance used for sync. Injected for testability.
     private let ditto: Ditto
 
     /// Debounce task for outbound sync — cancelled and recreated on each drawing change
-    private var syncTask: Task<Void, Never>?
+    private var outboundSyncDebounceTask: Task<Void, Never>?
 
     /// Debounce interval for coalescing rapid drawing changes
     private let syncDebounceNanoseconds: UInt64
@@ -42,12 +42,34 @@ class DrawingSyncCoordinator: NSObject, PKCanvasViewDelegate {
         self.model = DittoDrawingModel(drawingID: drawingID)
         self.syncDebounceNanoseconds = syncDebounceNanoseconds
         super.init()
-        // Observer filtered by drawingID so .first always matches
+
         do {
             observer = try ditto.store.registerObserver(
                 query: "SELECT * FROM drawings WHERE _id = :drawingID",
                 arguments: ["drawingID": drawingID],
-                handler: updateFromDitto(_:)
+                handlerWithSignalNext: { @Sendable [weak self] result, signalNext in
+                    // Extract Sendable values from the result inside the callback.
+                    // item.value is [String: Any?] which is not Sendable.
+                    var strokesMap: [String: String] = [:]
+                    if let item = result.items.first {
+                        defer { item.dematerialize() }
+                        if let rawMap = item.value["strokes"] as? [String: Any] {
+                            for (key, value) in rawMap {
+                                if let strokeString = value as? String {
+                                    strokesMap[key] = strokeString
+                                }
+                            }
+                        }
+                    }
+
+                    // Hop to main for UI work. signalNext is held until the work
+                    // completes, so the SDK coalesces intervening changes and delivers
+                    // only the latest state on the next callback.
+                    Task { @MainActor [weak self] in
+                        defer { signalNext() }
+                        self?.applyRemoteStrokesToCanvas(strokesMap: strokesMap)
+                    }
+                }
             )
         } catch {
             NSLog("Failed to register Ditto observer for drawingID %@: %@", model.drawingID, "\(error)")
@@ -56,7 +78,7 @@ class DrawingSyncCoordinator: NSObject, PKCanvasViewDelegate {
     }
 
     deinit {
-        syncTask?.cancel()
+        outboundSyncDebounceTask?.cancel()
         observer?.cancel()
     }
 
@@ -64,8 +86,8 @@ class DrawingSyncCoordinator: NSObject, PKCanvasViewDelegate {
         guard !isUpdatingFromDitto else { return }
 
         // Cancel any in-flight sync and debounce
-        syncTask?.cancel()
-        syncTask = Task { [weak self] in
+        outboundSyncDebounceTask?.cancel()
+        outboundSyncDebounceTask = Task { [weak self] in
             do {
                 try await Task.sleep(nanoseconds: self?.syncDebounceNanoseconds ?? 0)
             } catch {
@@ -136,31 +158,7 @@ class DrawingSyncCoordinator: NSObject, PKCanvasViewDelegate {
         }
     }
 
-    private func updateFromDitto(_ result: DittoSwift.DittoQueryResult) {
-        // Observer callback may fire on any thread; dispatch to main for UIKit/SwiftUI safety
-        let items = result.items
-        DispatchQueue.main.async { [weak self] in
-            self?.handleDittoUpdate(items: items)
-        }
-    }
-
-    private func handleDittoUpdate(items: [DittoSwift.DittoQueryResultItem]) {
-        // Observer is filtered by drawingID, so .first always matches
-        guard let item = items.first,
-              let rawMap = item.value["strokes"] as? [String: Any] else {
-            return
-        }
-
-        var strokesMap: [String: String] = [:]
-        for (key, value) in rawMap {
-            if let strokeString = value as? String {
-                strokesMap[key] = strokeString
-            }
-        }
-
-        // Cancel any pending sync — will be re-triggered if there are uncommitted local strokes
-        syncTask?.cancel()
-
+    private func applyRemoteStrokesToCanvas(strokesMap: [String: String]) {
         // Preserve newly created local strokes from the canvas (not the binding, which may be stale)
         let knownDates = Set(model.creationDateToKey.keys)
         let currentStrokes = canvasView?.drawing.strokes ?? parent.drawing.strokes

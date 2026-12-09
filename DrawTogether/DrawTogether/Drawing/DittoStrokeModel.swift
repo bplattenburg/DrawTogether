@@ -80,14 +80,6 @@ struct DittoStrokeModel {
     /// because PencilKit split a stroke during bitmap erasing, they are encoded together under one key
     /// via `encodeGroup`.
     static func generateKey(for date: Date) -> String {
-        ISO8601DateFormatter.fractional.string(from: date)
+        date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
     }
-}
-
-extension ISO8601DateFormatter {
-    static let fractional: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
 }

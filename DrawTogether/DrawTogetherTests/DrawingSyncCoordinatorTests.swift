@@ -24,7 +24,6 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
         let config = DittoConfig(databaseID: "test", connect: .smallPeersOnly(), persistenceDirectory: dir)
         ditto = try Ditto.openSync(config: config)
 
-        // Create coordinator with injected test Ditto and no debounce delay
         let parent = DrawingCanvasView(drawing: .constant(PKDrawing()), toolPicker: .constant(nil), drawingID: "1")
         coordinator = DrawingSyncCoordinator(parent, ditto: ditto, syncDebounceNanoseconds: 0, drawingID: "1")
 
@@ -57,10 +56,11 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
         return result.items.first?.value["strokes"] as? [String: Any] ?? [:]
     }
 
-    /// Triggers a canvas drawing change and waits for Ditto to reach the expected stroke count.
-    /// Uses a Ditto store observer to fulfill the expectation — no timers or polling.
-    private func triggerSyncAndWaitForDitto(expectedStrokeCount: Int, timeout: TimeInterval = 5.0) async throws {
-        let exp = expectation(description: "Ditto has \(expectedStrokeCount) strokes")
+    /// Triggers a canvas drawing change and waits for Ditto to commit the expected stroke count.
+    /// Uses a Ditto store observer to detect the commit, then waits for the coordinator's
+    /// model to catch up via onModelDidUpdate.
+    private func triggerSyncAndWait(expectedStrokeCount: Int, timeout: TimeInterval = 5.0) async throws {
+        let dittoExp = expectation(description: "Ditto has \(expectedStrokeCount) strokes")
 
         let observer = try ditto.store.registerObserver(
             query: "SELECT * FROM drawings WHERE _id = :id",
@@ -69,28 +69,25 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
             guard let item = result.items.first,
                   let strokes = item.value["strokes"] as? [String: Any],
                   strokes.count == expectedStrokeCount else { return }
-            exp.fulfill()
+            dittoExp.fulfill()
         }
 
         coordinator.canvasViewDrawingDidChange(canvasView)
-        await fulfillment(of: [exp], timeout: timeout)
+        await fulfillment(of: [dittoExp], timeout: timeout)
         observer.cancel()
-    }
 
-    /// Waits for the coordinator's model to reach the expected stroke count.
-    /// Hooks into the coordinator's onModelUpdate callback — no separate observers, timers, or polling.
-    private func waitForModel(strokeCount: Int, timeout: TimeInterval = 5.0) async {
-        // If already at expected count, return immediately
-        guard coordinator.model.strokeMap.count != strokeCount else { return }
-
-        let exp = expectation(description: "Model has \(strokeCount) strokes")
-        coordinator.onModelUpdate = { [weak self] in
-            guard let self, self.coordinator.model.strokeMap.count == strokeCount else { return }
-            exp.fulfill()
-            self.coordinator.onModelUpdate = nil
+        // Wait for the coordinator's model to reflect the committed state.
+        // The model updates via the coordinator's observer (handlerWithSignalNext),
+        // which delivers after the Ditto commit.
+        if coordinator.model.strokeMap.count != expectedStrokeCount {
+            let modelExp = expectation(description: "Model has \(expectedStrokeCount) strokes")
+            coordinator.onModelDidUpdate = { [weak self] in
+                guard let self, self.coordinator.model.strokeMap.count == expectedStrokeCount else { return }
+                modelExp.fulfill()
+                self.coordinator.onModelDidUpdate = nil
+            }
+            await fulfillment(of: [modelExp], timeout: timeout)
         }
-
-        await fulfillment(of: [exp], timeout: timeout)
     }
 
     // MARK: - Outbound Sync Tests
@@ -99,7 +96,10 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
         let stroke = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: Date(timeIntervalSince1970: 1000))
         canvasView.drawing = PKDrawing(strokes: [stroke])
 
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 1)
+        try await triggerSyncAndWait(expectedStrokeCount: 1)
+
+        let map = try await queryStrokesMap()
+        XCTAssertEqual(map.count, 1)
     }
 
     func testMultipleStrokesSyncInBatch() async throws {
@@ -108,48 +108,49 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
         let stroke3 = makeStroke(at: CGPoint(x: 90, y: 90), creationDate: Date(timeIntervalSince1970: 3000))
         canvasView.drawing = PKDrawing(strokes: [stroke1, stroke2, stroke3])
 
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 3)
+        try await triggerSyncAndWait(expectedStrokeCount: 3)
+
+        let map = try await queryStrokesMap()
+        XCTAssertEqual(map.count, 3)
     }
 
     func testRemovedStrokesUnsetFromDitto() async throws {
         let stroke1 = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: Date(timeIntervalSince1970: 1000))
         let stroke2 = makeStroke(at: CGPoint(x: 50, y: 50), creationDate: Date(timeIntervalSince1970: 2000))
 
-        // Sync both strokes
         canvasView.drawing = PKDrawing(strokes: [stroke1, stroke2])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 2)
+        try await triggerSyncAndWait(expectedStrokeCount: 2)
 
-        // Remove stroke1 from canvas, keep stroke2
         canvasView.drawing = PKDrawing(strokes: [stroke2])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 1)
+        try await triggerSyncAndWait(expectedStrokeCount: 1)
+
+        let map = try await queryStrokesMap()
+        XCTAssertEqual(map.count, 1)
     }
 
     func testMixedInsertAndRemoveInSingleSync() async throws {
         let stroke1 = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: Date(timeIntervalSince1970: 1000))
         let stroke2 = makeStroke(at: CGPoint(x: 50, y: 50), creationDate: Date(timeIntervalSince1970: 2000))
 
-        // Sync stroke1 and stroke2
         canvasView.drawing = PKDrawing(strokes: [stroke1, stroke2])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 2)
+        try await triggerSyncAndWait(expectedStrokeCount: 2)
 
-        // Replace stroke1 with stroke3, keep stroke2
         let stroke3 = makeStroke(at: CGPoint(x: 90, y: 90), creationDate: Date(timeIntervalSince1970: 3000))
         canvasView.drawing = PKDrawing(strokes: [stroke2, stroke3])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 2)
+        try await triggerSyncAndWait(expectedStrokeCount: 2)
+
+        let map = try await queryStrokesMap()
+        XCTAssertEqual(map.count, 2)
     }
 
     // MARK: - Inbound Sync Tests
 
     func testObserverUpdatesModelOnRemoteInsert() async throws {
-        // Sync a stroke through the coordinator first
         let stroke1 = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: Date(timeIntervalSince1970: 1000))
         canvasView.drawing = PKDrawing(strokes: [stroke1])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 1)
-
-        XCTAssertEqual(coordinator.model.strokeMap.count, 1)
+        try await triggerSyncAndWait(expectedStrokeCount: 1)
 
         // Simulate a remote peer inserting a stroke by writing directly to Ditto
-        // (bypasses the coordinator to mimic data arriving from another device)
         let remoteStroke = makeStroke(at: CGPoint(x: 200, y: 200), creationDate: Date(timeIntervalSince1970: 5000))
         guard let remoteJSON = DittoStrokeModel.encode(remoteStroke) else {
             XCTFail("Failed to encode remote stroke")
@@ -157,40 +158,44 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
         }
         let remoteKey = DittoStrokeModel.generateKey(for: remoteStroke.path.creationDate)
         let doc: [String: Any] = ["_id": coordinator.model.drawingID, "strokes": [remoteKey: remoteJSON]]
+
+        let exp = expectation(description: "Model has 2 strokes")
+        coordinator.onModelDidUpdate = { [weak self] in
+            guard let self, self.coordinator.model.strokeMap.count == 2 else { return }
+            exp.fulfill()
+            self.coordinator.onModelDidUpdate = nil
+        }
+
         try await ditto.store.execute(
             query: "INSERT INTO drawings VALUES (:doc) ON ID CONFLICT DO MERGE",
             arguments: ["doc": doc]
         )
 
-        // Wait for the coordinator's observer to update the model
-        await waitForModel(strokeCount: 2)
+        await fulfillment(of: [exp], timeout: 5.0)
     }
 
     // MARK: - Modified Stroke Tests
 
     func testModifiedStrokeSyncsToDitto() async throws {
-        // Sync an unmasked stroke
         let date = Date(timeIntervalSince1970: 1000)
         let stroke = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: date)
         canvasView.drawing = PKDrawing(strokes: [stroke])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 1)
+        try await triggerSyncAndWait(expectedStrokeCount: 1)
 
         // Apply a mask (simulating bitmap eraser) and sync again
         let mask = UIBezierPath(rect: CGRect(x: 0, y: 0, width: 50, height: 50))
         let maskedStroke = PKStroke(ink: stroke.ink, path: stroke.path, transform: stroke.transform, mask: mask)
         canvasView.drawing = PKDrawing(strokes: [maskedStroke])
 
-        // Wait for the model to update with the masked stroke
         let exp = expectation(description: "Model updated with masked stroke")
-        coordinator.onModelUpdate = { [weak self] in
+        coordinator.onModelDidUpdate = { [weak self] in
             guard let self else { return }
-            // Check that the stored stroke now has a mask
             if let key = self.coordinator.model.creationDateToKey[date],
                let encoded = self.coordinator.model.strokeMap[key] {
                 let decoded = DittoStrokeModel.decodeGroup(from: encoded)
                 if decoded.first?.mask != nil {
                     exp.fulfill()
-                    self.coordinator.onModelUpdate = nil
+                    self.coordinator.onModelDidUpdate = nil
                 }
             }
         }
@@ -199,14 +204,12 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
     }
 
     func testModifiedStrokeFromRemoteUpdatesLocal() async throws {
-        // Sync a stroke through the coordinator first
         let date = Date(timeIntervalSince1970: 1000)
         let stroke = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: date)
         canvasView.drawing = PKDrawing(strokes: [stroke])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 1)
+        try await triggerSyncAndWait(expectedStrokeCount: 1)
 
-        // Simulate a remote peer applying a bitmap eraser by writing a masked stroke
-        // directly to Ditto (bypasses the coordinator to mimic data arriving from another device)
+        // Simulate a remote peer applying a bitmap eraser
         let mask = UIBezierPath(rect: CGRect(x: 0, y: 0, width: 50, height: 50))
         let maskedStroke = PKStroke(ink: stroke.ink, path: stroke.path, transform: stroke.transform, mask: mask)
         guard let maskedEncoded = DittoStrokeModel.encode(maskedStroke) else {
@@ -215,37 +218,35 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
         }
         let key = coordinator.model.creationDateToKey[date]!
         let doc: [String: Any] = ["_id": coordinator.model.drawingID, "strokes": [key: maskedEncoded]]
-        try await ditto.store.execute(
-            query: "INSERT INTO drawings VALUES (:doc) ON ID CONFLICT DO UPDATE",
-            arguments: ["doc": doc]
-        )
 
-        // Wait for the coordinator's observer to update the model with the masked stroke
         let exp = expectation(description: "Model updated with remote masked stroke")
-        coordinator.onModelUpdate = { [weak self] in
+        coordinator.onModelDidUpdate = { [weak self] in
             guard let self else { return }
             if let encoded = self.coordinator.model.strokeMap[key] {
                 let decoded = DittoStrokeModel.decodeGroup(from: encoded)
                 if decoded.first?.mask != nil {
                     exp.fulfill()
-                    self.coordinator.onModelUpdate = nil
+                    self.coordinator.onModelDidUpdate = nil
                 }
             }
         }
-        await fulfillment(of: [exp], timeout: 5.0)
 
-        // Verify fingerprint was populated
+        try await ditto.store.execute(
+            query: "INSERT INTO drawings VALUES (:doc) ON ID CONFLICT DO UPDATE",
+            arguments: ["doc": doc]
+        )
+
+        await fulfillment(of: [exp], timeout: 5.0)
         XCTAssertNotNil(coordinator.model.groupFingerprints[key])
     }
 
     func testMixedInsertUpdateAndRemove() async throws {
-        // Sync strokes A and B
         let dateA = Date(timeIntervalSince1970: 1000)
         let dateB = Date(timeIntervalSince1970: 2000)
         let strokeA = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: dateA)
         let strokeB = makeStroke(at: CGPoint(x: 50, y: 50), creationDate: dateB)
         canvasView.drawing = PKDrawing(strokes: [strokeA, strokeB])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 2)
+        try await triggerSyncAndWait(expectedStrokeCount: 2)
 
         let keyA = coordinator.model.creationDateToKey[dateA]!
         let keyB = coordinator.model.creationDateToKey[dateB]!
@@ -257,24 +258,19 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
         let strokeC = makeStroke(at: CGPoint(x: 90, y: 90), creationDate: dateC)
         canvasView.drawing = PKDrawing(strokes: [maskedA, strokeC])
 
-        // Wait for Ditto to reflect: B removed, so keyB should be gone
-        let exp = expectation(description: "Ditto has mixed changes applied")
-        let observer = try ditto.store.registerObserver(
-            query: "SELECT * FROM drawings WHERE _id = :id",
-            arguments: ["id": coordinator.model.drawingID]
-        ) { result in
-            guard let item = result.items.first,
-                  let strokes = item.value["strokes"] as? [String: Any] else { return }
-            // B should be removed and we should have exactly 2 strokes
-            if strokes[keyB] == nil && strokes.count == 2 {
+        let exp = expectation(description: "Model has mixed changes applied")
+        coordinator.onModelDidUpdate = { [weak self] in
+            guard let self else { return }
+            let model = self.coordinator.model
+            if model.strokeMap.count == 2 && model.strokeMap[keyB] == nil {
                 exp.fulfill()
+                self.coordinator.onModelDidUpdate = nil
             }
         }
         coordinator.canvasViewDrawingDidChange(canvasView)
         await fulfillment(of: [exp], timeout: 5.0)
-        observer.cancel()
 
-        // Verify A has a mask
+        // Verify A has a mask in Ditto
         let dittoMap = try await queryStrokesMap()
         if let encodedA = dittoMap[keyA] as? String {
             let decodedA = DittoStrokeModel.decodeGroup(from: encodedA)
@@ -288,42 +284,35 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
     // MARK: - Round-Trip Tests
 
     func testFullRoundTrip() async throws {
-        // 1. Draw two strokes and sync
         let stroke1 = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: Date(timeIntervalSince1970: 1000))
         let stroke2 = makeStroke(at: CGPoint(x: 50, y: 50), creationDate: Date(timeIntervalSince1970: 2000))
         canvasView.drawing = PKDrawing(strokes: [stroke1, stroke2])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 2)
+        try await triggerSyncAndWait(expectedStrokeCount: 2)
 
-        // 2. Verify model can reconstruct a drawing with correct stroke count
         XCTAssertEqual(coordinator.model.drawing().strokes.count, 2)
 
-        // 3. Remove one stroke and sync
         canvasView.drawing = PKDrawing(strokes: [stroke2])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 1)
+        try await triggerSyncAndWait(expectedStrokeCount: 1)
 
-        // 4. Verify model has one
         XCTAssertEqual(coordinator.model.drawing().strokes.count, 1)
     }
 
     // MARK: - Per-Drawing Coordinator Isolation Tests
 
     func testNewCoordinatorStartsWithCleanState() async throws {
-        // Sync a stroke to drawing "1"
         let stroke = makeStroke(at: CGPoint(x: 10, y: 10), creationDate: Date(timeIntervalSince1970: 1000))
         canvasView.drawing = PKDrawing(strokes: [stroke])
-        try await triggerSyncAndWaitForDitto(expectedStrokeCount: 1)
+        try await triggerSyncAndWait(expectedStrokeCount: 1)
 
-        // Create a new coordinator for drawing "2" (simulating navigation to a new drawing)
         let parent2 = DrawingCanvasView(drawing: .constant(PKDrawing()), toolPicker: .constant(nil), drawingID: "2")
         let coordinator2 = DrawingSyncCoordinator(parent2, ditto: ditto, syncDebounceNanoseconds: 0, drawingID: "2")
 
-        XCTAssertEqual(coordinator2.model.drawingID, "2", "New coordinator should have its own drawingID")
-        XCTAssertTrue(coordinator2.model.strokeMap.isEmpty, "New coordinator should start with empty state")
-        XCTAssertTrue(coordinator2.model.creationDateToKey.isEmpty, "New coordinator should have no key mappings")
+        XCTAssertEqual(coordinator2.model.drawingID, "2")
+        XCTAssertTrue(coordinator2.model.strokeMap.isEmpty)
+        XCTAssertTrue(coordinator2.model.creationDateToKey.isEmpty)
     }
 
     func testNewCoordinatorReceivesExistingDrawingStrokes() async throws {
-        // Insert strokes for drawing "2" directly into Ditto
         let stroke = makeStroke(at: CGPoint(x: 42, y: 42), creationDate: Date(timeIntervalSince1970: 1000))
         guard let encoded = DittoStrokeModel.encode(stroke) else {
             XCTFail("Failed to encode stroke")
@@ -336,15 +325,14 @@ final class DrawingSyncCoordinatorTests: XCTestCase {
             arguments: ["doc": doc]
         )
 
-        // Create a new coordinator for drawing "2" and wait for its observer to deliver strokes
         let parent2 = DrawingCanvasView(drawing: .constant(PKDrawing()), toolPicker: .constant(nil), drawingID: "2")
         let coordinator2 = DrawingSyncCoordinator(parent2, ditto: ditto, syncDebounceNanoseconds: 0, drawingID: "2")
 
-        let exp = expectation(description: "Coordinator 2 model updated with drawing 2 strokes")
-        coordinator2.onModelUpdate = {
+        let exp = expectation(description: "Coordinator 2 model updated")
+        coordinator2.onModelDidUpdate = {
             if coordinator2.model.strokeMap.count == 1 {
                 exp.fulfill()
-                coordinator2.onModelUpdate = nil
+                coordinator2.onModelDidUpdate = nil
             }
         }
         await fulfillment(of: [exp], timeout: 5.0)
